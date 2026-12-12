@@ -12,7 +12,7 @@ use crate::audio::{
 };
 use crate::capture::{
     default_backend as default_capture_backend, CaptureBackend, CaptureRequest, CaptureSession,
-    CaptureStats, CaptureTarget, CropRect, MonitorInfo, WindowInfo,
+    CaptureStats, CaptureTarget, CropRect, FrameBufferPool, MonitorInfo, WindowInfo,
 };
 use crate::clock::RecordingClock;
 use crate::config::AppConfig;
@@ -57,14 +57,34 @@ impl ActiveRecording {
     pub fn stop(self) -> Result<EncoderSummary> {
         // 0. Atomically close the shared A/V gate so video and audio stop emitting together.
         self.clock.mark_stopped();
-        // 1. Stop video capture so video channel closes -> video pipe EOF.
-        self.capture_session.stop()?;
-        // 2. Stop audio mixer & WASAPI streams so audio pipe channels close -> audio pipe EOF.
+
+        // 1. Always shut down every subsystem unconditionally so a failure in one
+        //    component never leaks audio streams, worker threads, or FFmpeg processes.
+        let capture_res = self.capture_session.stop();
+
         if let Some(mixer) = self.audio_mixer {
             mixer.stop();
         }
-        // 3. Wait for FFmpeg to flush and finalize the Matroska container.
-        self.encoder_session.finish()
+
+        let encoder_res = self.encoder_session.finish();
+
+        match (capture_res, encoder_res) {
+            (Ok(()), Ok(summary)) => Ok(summary),
+            (Err(cap_err), Ok(summary)) => {
+                warn!(
+                    output = %summary.output_path.display(),
+                    "Capture stop returned error after finalizing recording: {cap_err:#}"
+                );
+                Err(anyhow!(
+                    "capture stop failed (recording finalized at {}): {cap_err}",
+                    summary.output_path.display()
+                ))
+            }
+            (Ok(()), Err(enc_err)) => Err(enc_err),
+            (Err(cap_err), Err(enc_err)) => Err(anyhow!(
+                "multiple shutdown errors — capture: {cap_err}; encoder: {enc_err}"
+            )),
+        }
     }
 }
 
@@ -230,8 +250,10 @@ impl RecorderEngine {
             audio_pipe_rxs.push(rx);
         }
 
-        // Bounded video frame channel so WGC never stalls on encoding or disk I/O.
+        // Bounded video frame channel + reusable buffer pool so WGC never stalls on
+        // encoding or churns heap allocations at 1080p/1440p/4K 60 FPS.
         let (video_tx, video_rx) = crossbeam_channel::bounded(8);
+        let frame_pool = FrameBufferPool::new(10);
 
         let encoder_cfg = EncoderConfig {
             ffmpeg_path: probe.ffmpeg_path.clone(),
@@ -249,6 +271,7 @@ impl RecorderEngine {
         let encoder_session = match self.encoder.start(
             encoder_cfg,
             video_rx,
+            frame_pool.clone(),
             audio_pipe_rxs,
             Arc::clone(&clock),
         ) {
@@ -262,7 +285,7 @@ impl RecorderEngine {
         };
 
         let audio_mixer = if plan.any_enabled() {
-            Some(AudioMixerSession::start(
+            match AudioMixerSession::start(
                 audio_streams,
                 sys_rx,
                 mic_rx,
@@ -270,7 +293,16 @@ impl RecorderEngine {
                 audio_pipe_txs,
                 Arc::clone(&audio_controls),
                 Arc::clone(&clock),
-            )?)
+            ) {
+                Ok(mixer) => Some(mixer),
+                Err(e) => {
+                    // Roll back encoder cleanly (FfmpegSession::Drop kills ffmpeg & closes pipes).
+                    drop(video_tx);
+                    drop(encoder_session);
+                    let _ = std::fs::remove_file(&output_path);
+                    return Err(e);
+                }
+            }
         } else {
             None
         };
@@ -286,15 +318,19 @@ impl RecorderEngine {
         let capture_session = match self.capture.start_capture(
             capture_req,
             video_tx,
+            frame_pool,
             Arc::clone(&clock),
             Arc::clone(&stats),
         ) {
             Ok(session) => session,
             Err(e) => {
+                // Roll back audio mixer + encoder cleanly on partial startup failure.
+                clock.mark_stopped();
                 if let Some(mixer) = audio_mixer {
                     mixer.stop();
                 }
-                let _ = encoder_session.finish();
+                drop(encoder_session);
+                let _ = std::fs::remove_file(&output_path);
                 return Err(e);
             }
         };
@@ -478,4 +514,124 @@ pub fn run_self_test(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FailingCaptureSession;
+    impl CaptureSession for FailingCaptureSession {
+        fn stop(self: Box<Self>) -> Result<()> {
+            Err(anyhow!("simulated capture stop failure"))
+        }
+    }
+
+    struct TrackingEncoderSession {
+        finished_flag: Arc<AtomicBool>,
+        should_fail: bool,
+    }
+    impl EncoderSession for TrackingEncoderSession {
+        fn finish(self: Box<Self>) -> Result<EncoderSummary> {
+            self.finished_flag.store(true, Ordering::Release);
+            if self.should_fail {
+                Err(anyhow!("simulated encoder finalize failure"))
+            } else {
+                Ok(EncoderSummary {
+                    output_path: PathBuf::from("test.mkv"),
+                    frames_encoded: 10,
+                    active_duration: Duration::from_secs(1),
+                    file_size_bytes: 1024,
+                })
+            }
+        }
+    }
+
+    #[test]
+    fn shutdown_runs_encoder_even_when_capture_stop_fails() {
+        let encoder_finished = Arc::new(AtomicBool::new(false));
+        let active = ActiveRecording {
+            output_path: PathBuf::from("test.mkv"),
+            encoder_name: "mock".into(),
+            width: 640,
+            height: 360,
+            fps: 30,
+            audio_track_count: 0,
+            clock: Arc::new(RecordingClock::start_now()),
+            stats: Arc::new(CaptureStats::default()),
+            audio_controls: AudioControls::new(1.0, false, 1.0, false),
+            capture_session: Box::new(FailingCaptureSession),
+            audio_mixer: None,
+            encoder_session: Box::new(TrackingEncoderSession {
+                finished_flag: Arc::clone(&encoder_finished),
+                should_fail: false,
+            }),
+        };
+
+        let err = active.stop().expect_err("capture error should be reported");
+        assert!(
+            encoder_finished.load(Ordering::Acquire),
+            "encoder.finish() must still execute when capture.stop() fails"
+        );
+        assert!(err.to_string().contains("simulated capture stop failure"));
+    }
+
+    #[test]
+    fn shutdown_preserves_multiple_errors() {
+        let encoder_finished = Arc::new(AtomicBool::new(false));
+        let active = ActiveRecording {
+            output_path: PathBuf::from("test.mkv"),
+            encoder_name: "mock".into(),
+            width: 640,
+            height: 360,
+            fps: 30,
+            audio_track_count: 0,
+            clock: Arc::new(RecordingClock::start_now()),
+            stats: Arc::new(CaptureStats::default()),
+            audio_controls: AudioControls::new(1.0, false, 1.0, false),
+            capture_session: Box::new(FailingCaptureSession),
+            audio_mixer: None,
+            encoder_session: Box::new(TrackingEncoderSession {
+                finished_flag: Arc::clone(&encoder_finished),
+                should_fail: true,
+            }),
+        };
+
+        let err = active.stop().expect_err("both errors should be reported");
+        let msg = err.to_string();
+        assert!(encoder_finished.load(Ordering::Acquire));
+        assert!(msg.contains("simulated capture stop failure"));
+        assert!(msg.contains("simulated encoder finalize failure"));
+    }
+
+    #[test]
+    fn repeated_pause_resume_cycles_stay_consistent() {
+        let clock = Arc::new(RecordingClock::start_now());
+        let controls = AudioControls::new(1.0, false, 1.0, false);
+        let (tx, _rx) = crossbeam_channel::bounded(64);
+        let mixer = AudioMixerSession::start(
+            Vec::new(),
+            None,
+            None,
+            false,
+            vec![tx],
+            controls,
+            Arc::clone(&clock),
+        )
+        .unwrap();
+
+        for _ in 0..20 {
+            clock.pause();
+            assert!(!clock.is_emitting());
+            std::thread::sleep(Duration::from_millis(5));
+            clock.resume();
+            assert!(clock.is_emitting());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        clock.mark_stopped();
+        assert!(!clock.is_emitting());
+        mixer.stop();
+    }
 }

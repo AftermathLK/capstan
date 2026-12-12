@@ -10,7 +10,7 @@ use anyhow::{anyhow, Context, Result};
 use crossbeam_channel::{Receiver, Sender};
 use tracing::{debug, error, info, warn};
 
-use crate::capture::RawVideoFrame;
+use crate::capture::{FrameBufferPool, RawVideoFrame};
 use crate::clock::RecordingClock;
 use crate::encoder::probe::hidden_command;
 use crate::encoder::{EncoderBackend, EncoderConfig, EncoderSession, EncoderSummary};
@@ -24,6 +24,7 @@ impl EncoderBackend for FfmpegEncoderBackend {
         &self,
         config: EncoderConfig,
         video_rx: Receiver<RawVideoFrame>,
+        frame_pool: FrameBufferPool,
         audio_rxs: Vec<Receiver<Vec<u8>>>,
         clock: Arc<RecordingClock>,
     ) -> Result<Box<dyn EncoderSession>> {
@@ -39,20 +40,31 @@ impl EncoderBackend for FfmpegEncoderBackend {
         let seq = PIPE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let video_pipe_name = format!(r"\\.\pipe\capstan_{pid}_{seq}_video");
 
-        // Bounded channel carrying tightly packed BGRA frames to the video named-pipe writer.
-        let (video_pipe_tx, video_pipe_rx) = crossbeam_channel::bounded::<Vec<u8>>(8);
+        // Bounded channel carrying shared Arc<Vec<u8>> BGRA frames to the video named-pipe writer
+        // (zero-copy Arc::clone on static ticks, recycled back to FrameBufferPool after WriteFile).
+        let (video_pipe_tx, video_pipe_rx) = crossbeam_channel::bounded::<Arc<Vec<u8>>>(8);
 
         // 1. Create and spawn each Windows named-pipe listener thread BEFORE starting
         //    the ffmpeg child process so sequential input opens never deadlock.
         let mut pipe_workers = Vec::with_capacity(1 + audio_rxs.len());
-        let video_worker =
-            spawn_named_pipe_writer(video_pipe_name.clone(), 4 * 1024 * 1024, video_pipe_rx)?;
+        let video_worker = spawn_named_pipe_writer(
+            video_pipe_name.clone(),
+            4 * 1024 * 1024,
+            PipeSource::SharedVideo {
+                rx: video_pipe_rx,
+                pool: frame_pool.clone(),
+            },
+        )?;
         pipe_workers.push(video_worker);
 
         let mut audio_pipe_names = Vec::with_capacity(audio_rxs.len());
         for (idx, audio_rx) in audio_rxs.into_iter().enumerate() {
             let pipe_name = format!(r"\\.\pipe\capstan_{pid}_{seq}_audio_{idx}");
-            let worker = spawn_named_pipe_writer(pipe_name.clone(), 256 * 1024, audio_rx)?;
+            let worker = spawn_named_pipe_writer(
+                pipe_name.clone(),
+                256 * 1024,
+                PipeSource::OwnedAudio(audio_rx),
+            )?;
             pipe_workers.push(worker);
             audio_pipe_names.push(pipe_name);
         }
@@ -179,12 +191,14 @@ impl EncoderBackend for FfmpegEncoderBackend {
         let fps = config.fps.max(1);
         let expected_bytes = (config.width as usize) * (config.height as usize) * 4;
 
+        let pacer_pool = frame_pool.clone();
         let pacer_thread = thread::Builder::new()
             .name("capstan-video-pacer".into())
             .spawn(move || {
                 run_video_pacer(
                     video_rx,
                     video_pipe_tx,
+                    pacer_pool,
                     pacer_clock,
                     fps,
                     expected_bytes,
@@ -202,6 +216,7 @@ impl EncoderBackend for FfmpegEncoderBackend {
             pipe_workers,
             stderr_thread: stderr_thread.flatten(),
             stderr_lines,
+            finished: false,
         }))
     }
 }
@@ -229,7 +244,8 @@ fn apply_encoder_tuning(cmd: &mut std::process::Command, encoder_name: &str) {
 
 fn run_video_pacer(
     video_rx: Receiver<RawVideoFrame>,
-    pipe_tx: Sender<Vec<u8>>,
+    pipe_tx: Sender<Arc<Vec<u8>>>,
+    frame_pool: FrameBufferPool,
     clock: Arc<RecordingClock>,
     fps: u32,
     expected_bytes: usize,
@@ -239,9 +255,12 @@ fn run_video_pacer(
 
     // Wait for the first real captured frame, then open the shared A/V gate so
     // video and all audio tracks begin emitting at the exact same instant.
-    let mut latest_frame: Vec<u8> = match video_rx.recv() {
+    let mut latest_frame: Arc<Vec<u8>> = match video_rx.recv() {
         Ok(f) if f.bgra.len() == expected_bytes => f.bgra,
-        Ok(_) => vec![0u8; expected_bytes],
+        Ok(f) => {
+            frame_pool.recycle(f.bgra);
+            Arc::new(frame_pool.acquire(expected_bytes))
+        }
         Err(_) => return,
     };
     clock.mark_started();
@@ -249,13 +268,17 @@ fn run_video_pacer(
     let mut next_tick = Instant::now();
 
     loop {
-        // Drain any newer frames that arrived since the last tick, keeping the freshest.
+        // Drain any newer frames that arrived since the last tick, keeping the freshest
+        // and recycling superseded buffers back to the pool.
         let mut disconnected = false;
         loop {
             match video_rx.try_recv() {
                 Ok(f) => {
                     if f.bgra.len() == expected_bytes {
-                        latest_frame = f.bgra;
+                        let prev = std::mem::replace(&mut latest_frame, f.bgra);
+                        frame_pool.recycle(prev);
+                    } else {
+                        frame_pool.recycle(f.bgra);
                     }
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => break,
@@ -271,7 +294,8 @@ fn run_video_pacer(
         }
 
         if clock.is_emitting() {
-            if pipe_tx.send(latest_frame.clone()).is_err() {
+            // Zero-copy Arc refcount bump instead of cloning the full BGRA frame!
+            if pipe_tx.send(Arc::clone(&latest_frame)).is_err() {
                 debug!("Video pipe writer closed; stopping pacer");
                 break;
             }
@@ -286,7 +310,10 @@ fn run_video_pacer(
             match video_rx.recv_timeout(wait) {
                 Ok(f) => {
                     if f.bgra.len() == expected_bytes {
-                        latest_frame = f.bgra;
+                        let prev = std::mem::replace(&mut latest_frame, f.bgra);
+                        frame_pool.recycle(prev);
+                    } else {
+                        frame_pool.recycle(f.bgra);
                     }
                     // Sleep any remaining portion of the tick so cadence stays steady.
                     let remaining = next_tick.saturating_duration_since(Instant::now());
@@ -304,6 +331,8 @@ fn run_video_pacer(
             }
         }
     }
+
+    frame_pool.recycle(latest_frame);
 }
 
 struct FfmpegSession {
@@ -315,10 +344,38 @@ struct FfmpegSession {
     pipe_workers: Vec<NamedPipeWorker>,
     stderr_thread: Option<JoinHandle<()>>,
     stderr_lines: Arc<parking_lot::Mutex<Vec<String>>>,
+    finished: bool,
+}
+
+impl Drop for FfmpegSession {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        // RAII safety net: if dropped without `finish()` (e.g., partial startup rollback
+        // or panic), terminate ffmpeg and unblock all pipe listeners so nothing leaks.
+        warn!(
+            output = %self.config.output_path.display(),
+            "FfmpegSession dropped without finish(); terminating ffmpeg cleanly"
+        );
+        self.clock.mark_stopped();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for worker in self.pipe_workers.drain(..) {
+            worker.abort_and_join();
+        }
+        if let Some(handle) = self.pacer_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl EncoderSession for FfmpegSession {
     fn finish(mut self: Box<Self>) -> Result<EncoderSummary> {
+        self.finished = true;
         let active_duration = self.clock.elapsed_active();
 
         // 1. Wait for pacer to observe video_rx disconnect and drop pipe_tx.
@@ -396,11 +453,19 @@ impl NamedPipeWorker {
     }
 }
 
+enum PipeSource {
+    SharedVideo {
+        rx: Receiver<Arc<Vec<u8>>>,
+        pool: FrameBufferPool,
+    },
+    OwnedAudio(Receiver<Vec<u8>>),
+}
+
 #[cfg(windows)]
 fn spawn_named_pipe_writer(
     pipe_name: String,
     out_buffer_size: u32,
-    rx: Receiver<Vec<u8>>,
+    source: PipeSource,
 ) -> Result<NamedPipeWorker> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -409,9 +474,7 @@ fn spawn_named_pipe_writer(
     use windows::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
     };
-    use windows::Win32::Storage::FileSystem::{
-        FlushFileBuffers, WriteFile, PIPE_ACCESS_OUTBOUND,
-    };
+    use windows::Win32::Storage::FileSystem::{FlushFileBuffers, PIPE_ACCESS_OUTBOUND};
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
@@ -466,25 +529,24 @@ fn spawn_named_pipe_writer(
             connected_clone.store(true, Ordering::Release);
             debug!(pipe = %name_for_thread, "FFmpeg connected to named pipe");
 
-            while let Ok(buf) = rx.recv() {
-                let mut offset = 0usize;
-                let mut write_failed = false;
-                while offset < buf.len() {
-                    let mut written = 0u32;
-                    let res = unsafe {
-                        WriteFile(handle, Some(&buf[offset..]), Some(&mut written), None)
-                    };
-                    match res {
-                        Ok(()) if written > 0 => offset += written as usize,
-                        _ => {
-                            write_failed = true;
+            match source {
+                PipeSource::SharedVideo { rx, pool } => {
+                    while let Ok(buf) = rx.recv() {
+                        let ok = write_all_to_pipe(handle, &buf);
+                        pool.recycle(buf);
+                        if !ok {
+                            debug!(pipe = %name_for_thread, "Named pipe write ended (client closed)");
                             break;
                         }
                     }
                 }
-                if write_failed {
-                    debug!(pipe = %name_for_thread, "Named pipe write ended (client closed)");
-                    break;
+                PipeSource::OwnedAudio(rx) => {
+                    while let Ok(buf) = rx.recv() {
+                        if !write_all_to_pipe(handle, &buf) {
+                            debug!(pipe = %name_for_thread, "Named pipe write ended (client closed)");
+                            break;
+                        }
+                    }
                 }
             }
 
@@ -501,6 +563,22 @@ fn spawn_named_pipe_writer(
         connected,
         handle: Some(join),
     })
+}
+
+#[cfg(windows)]
+fn write_all_to_pipe(handle: windows::Win32::Foundation::HANDLE, buf: &[u8]) -> bool {
+    use windows::Win32::Storage::FileSystem::WriteFile;
+
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        let mut written = 0u32;
+        let res = unsafe { WriteFile(handle, Some(&buf[offset..]), Some(&mut written), None) };
+        match res {
+            Ok(()) if written > 0 => offset += written as usize,
+            _ => return false,
+        }
+    }
+    true
 }
 
 #[cfg(windows)]

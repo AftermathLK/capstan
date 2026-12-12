@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Receiver, Sender};
 use serde::{Deserialize, Serialize};
 
 use crate::clock::RecordingClock;
@@ -11,6 +11,40 @@ use crate::clock::RecordingClock;
 pub mod cursor_fx;
 #[cfg(windows)]
 pub mod windows;
+
+/// Lock-free bounded pool of reusable BGRA frame buffers to eliminate
+/// per-frame heap allocations at high resolutions (1080p/1440p/4K @ 60 FPS).
+#[derive(Clone, Debug)]
+pub struct FrameBufferPool {
+    tx: Sender<Vec<u8>>,
+    rx: Receiver<Vec<u8>>,
+}
+
+impl FrameBufferPool {
+    pub fn new(capacity: usize) -> Self {
+        let (tx, rx) = crossbeam_channel::bounded(capacity.max(2));
+        Self { tx, rx }
+    }
+
+    /// Returns a pooled buffer sized to `byte_len`, or allocates a fresh one if the pool is empty.
+    pub fn acquire(&self, byte_len: usize) -> Vec<u8> {
+        if let Ok(mut buf) = self.rx.try_recv() {
+            if buf.len() != byte_len {
+                buf.resize(byte_len, 0);
+            }
+            buf
+        } else {
+            vec![0u8; byte_len]
+        }
+    }
+
+    /// Returns a buffer to the pool if this `Arc` is the sole remaining owner.
+    pub fn recycle(&self, buf: Arc<Vec<u8>>) {
+        if let Ok(vec) = Arc::try_unwrap(buf) {
+            let _ = self.tx.try_send(vec);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MonitorInfo {
@@ -83,7 +117,7 @@ pub struct RawVideoFrame {
     pub width: u32,
     pub height: u32,
     pub pts: Duration,
-    pub bgra: Vec<u8>,
+    pub bgra: Arc<Vec<u8>>,
 }
 
 #[derive(Debug, Default)]
@@ -114,6 +148,7 @@ pub trait CaptureBackend: Send + Sync {
         &self,
         request: CaptureRequest,
         frame_tx: Sender<RawVideoFrame>,
+        frame_pool: FrameBufferPool,
         clock: Arc<RecordingClock>,
         stats: Arc<CaptureStats>,
     ) -> Result<Box<dyn CaptureSession>>;
@@ -140,5 +175,31 @@ pub fn set_window_capture_exclusion(hwnd: isize, exclude: bool) -> Result<()> {
     {
         let _ = (hwnd, exclude);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_buffer_pool_reuses_allocations() {
+        let pool = FrameBufferPool::new(4);
+        let buf = pool.acquire(1024);
+        let original_ptr = buf.as_ptr();
+        let shared = Arc::new(buf);
+
+        // While a second Arc reference exists, recycle is a safe no-op.
+        let second_ref = Arc::clone(&shared);
+        pool.recycle(shared);
+        drop(second_ref);
+
+        // Allocate + recycle with refcount == 1 -> next acquire reuses the same allocation.
+        let buf2 = pool.acquire(1024);
+        let recycled_ptr = buf2.as_ptr();
+        pool.recycle(Arc::new(buf2));
+        let buf3 = pool.acquire(1024);
+        assert_eq!(buf3.as_ptr(), recycled_ptr);
+        assert_ne!(original_ptr, std::ptr::null());
     }
 }

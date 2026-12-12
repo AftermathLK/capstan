@@ -24,7 +24,7 @@ use windows_capture::window::Window;
 use crate::capture::cursor_fx::{CursorFxCompositor, CursorFxConfig};
 use crate::capture::{
     CaptureBackend, CaptureRequest, CaptureSession, CaptureStats, CaptureTarget, CropRect,
-    MonitorInfo, RawVideoFrame, WindowInfo,
+    FrameBufferPool, MonitorInfo, RawVideoFrame, WindowInfo,
 };
 use crate::clock::RecordingClock;
 
@@ -119,6 +119,7 @@ impl CaptureBackend for WindowsCaptureBackend {
         &self,
         request: CaptureRequest,
         frame_tx: Sender<RawVideoFrame>,
+        frame_pool: FrameBufferPool,
         clock: Arc<RecordingClock>,
         stats: Arc<CaptureStats>,
     ) -> Result<Box<dyn CaptureSession>> {
@@ -155,6 +156,7 @@ impl CaptureBackend for WindowsCaptureBackend {
 
                 let flags = HandlerFlags {
                     frame_tx,
+                    frame_pool,
                     clock,
                     stats,
                     crop,
@@ -192,6 +194,7 @@ impl CaptureBackend for WindowsCaptureBackend {
                 let (origin_x, origin_y) = window_client_origin(hwnd).unwrap_or((0, 0));
                 let flags = HandlerFlags {
                     frame_tx,
+                    frame_pool,
                     clock,
                     stats,
                     crop: None,
@@ -268,6 +271,7 @@ fn window_client_origin(hwnd: isize) -> Option<(i32, i32)> {
 
 struct HandlerFlags {
     frame_tx: Sender<RawVideoFrame>,
+    frame_pool: FrameBufferPool,
     clock: Arc<RecordingClock>,
     stats: Arc<CaptureStats>,
     crop: Option<CropRect>,
@@ -316,28 +320,35 @@ impl GraphicsCaptureApiHandler for WgcHandler {
             .as_nopadding_buffer()
             .map_err(|e| anyhow!("WGC frame nopadding buffer failed: {e}"))?;
 
-        let (out_w, out_h, mut bgra) = if let Some(crop) = self.flags.crop {
+        let dst_bytes = (self.flags.expected_w as usize) * (self.flags.expected_h as usize) * 4;
+        let mut bgra = self.flags.frame_pool.acquire(dst_bytes);
+        let (out_w, out_h) = if let Some(crop) = self.flags.crop {
             let clamped = crop.clamp_even(src_w, src_h);
-            let out_w = clamped.width.min(self.flags.expected_w);
-            let out_h = clamped.height.min(self.flags.expected_h);
-            let cropped = copy_region_bgra(
+            let copy_w = clamped.width.min(self.flags.expected_w);
+            let copy_h = clamped.height.min(self.flags.expected_h);
+            copy_region_bgra_into(
                 raw_bytes,
                 src_w,
                 src_h,
                 clamped.x,
                 clamped.y,
-                out_w,
-                out_h,
+                copy_w,
+                copy_h,
                 self.flags.expected_w,
                 self.flags.expected_h,
+                &mut bgra,
             );
-            (self.flags.expected_w, self.flags.expected_h, cropped)
-        } else if src_w == self.flags.expected_w && src_h == self.flags.expected_h {
-            (src_w, src_h, raw_bytes.to_vec())
+            (self.flags.expected_w, self.flags.expected_h)
+        } else if src_w == self.flags.expected_w
+            && src_h == self.flags.expected_h
+            && raw_bytes.len() == bgra.len()
+        {
+            bgra.copy_from_slice(raw_bytes);
+            (src_w, src_h)
         } else {
             let copy_w = src_w.min(self.flags.expected_w);
             let copy_h = src_h.min(self.flags.expected_h);
-            let fitted = copy_region_bgra(
+            copy_region_bgra_into(
                 raw_bytes,
                 src_w,
                 src_h,
@@ -347,8 +358,9 @@ impl GraphicsCaptureApiHandler for WgcHandler {
                 copy_h,
                 self.flags.expected_w,
                 self.flags.expected_h,
+                &mut bgra,
             );
-            (self.flags.expected_w, self.flags.expected_h, fitted)
+            (self.flags.expected_w, self.flags.expected_h)
         };
 
         if self.compositor.is_active() {
@@ -364,7 +376,7 @@ impl GraphicsCaptureApiHandler for WgcHandler {
             width: out_w,
             height: out_h,
             pts,
-            bgra,
+            bgra: Arc::new(bgra),
         };
 
         match self.flags.frame_tx.try_send(video_frame) {
@@ -374,13 +386,15 @@ impl GraphicsCaptureApiHandler for WgcHandler {
                     .frames_captured
                     .fetch_add(1, Ordering::Relaxed);
             }
-            Err(crossbeam_channel::TrySendError::Full(_)) => {
+            Err(crossbeam_channel::TrySendError::Full(dropped)) => {
+                self.flags.frame_pool.recycle(dropped.bgra);
                 self.flags
                     .stats
                     .frames_dropped
                     .fetch_add(1, Ordering::Relaxed);
             }
-            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+            Err(crossbeam_channel::TrySendError::Disconnected(dropped)) => {
+                self.flags.frame_pool.recycle(dropped.bgra);
                 warn!("Video frame channel disconnected; stopping WGC handler");
             }
         }
@@ -407,10 +421,10 @@ impl CaptureSession for WgcSession {
     }
 }
 
-/// Copies a sub-rectangle from a tightly packed BGRA source buffer into a tightly
-/// packed BGRA destination buffer of size `dst_w x dst_h` (black-padded if needed).
+/// Copies a sub-rectangle from a tightly packed BGRA source buffer into an existing
+/// destination buffer of size `dst_w x dst_h` (zero-padding any uncovered pixels).
 #[allow(clippy::too_many_arguments)]
-fn copy_region_bgra(
+fn copy_region_bgra_into(
     src: &[u8],
     src_w: u32,
     src_h: u32,
@@ -420,14 +434,19 @@ fn copy_region_bgra(
     copy_h: u32,
     dst_w: u32,
     dst_h: u32,
-) -> Vec<u8> {
+    dst: &mut [u8],
+) {
     let dst_stride = (dst_w as usize) * 4;
     let src_stride = (src_w as usize) * 4;
-    let mut dst = vec![0u8; dst_stride * (dst_h as usize)];
 
     let safe_h = copy_h.min(src_h.saturating_sub(crop_y)).min(dst_h) as usize;
     let safe_w_bytes = (copy_w.min(src_w.saturating_sub(crop_x)).min(dst_w) as usize) * 4;
     let x_offset_bytes = (crop_x as usize) * 4;
+
+    // Only zero-fill if the copied region doesn't completely cover dst.
+    if safe_h < dst_h as usize || safe_w_bytes < dst_stride {
+        dst.fill(0);
+    }
 
     for row in 0..safe_h {
         let src_start = (crop_y as usize + row) * src_stride + x_offset_bytes;
@@ -437,6 +456,4 @@ fn copy_region_bgra(
                 .copy_from_slice(&src[src_start..src_start + safe_w_bytes]);
         }
     }
-
-    dst
 }

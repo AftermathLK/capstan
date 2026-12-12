@@ -6,7 +6,7 @@ use anyhow::Result;
 use crossbeam_channel::Receiver;
 use serde::{Deserialize, Serialize};
 
-use crate::capture::RawVideoFrame;
+use crate::capture::{FrameBufferPool, RawVideoFrame};
 use crate::clock::RecordingClock;
 
 pub mod ffmpeg;
@@ -106,6 +106,7 @@ pub trait EncoderBackend: Send + Sync {
         &self,
         config: EncoderConfig,
         video_rx: Receiver<RawVideoFrame>,
+        frame_pool: FrameBufferPool,
         audio_rxs: Vec<Receiver<Vec<u8>>>,
         clock: Arc<RecordingClock>,
     ) -> Result<Box<dyn EncoderSession>>;
