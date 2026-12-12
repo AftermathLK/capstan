@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+*.mkv
+*.mp4
+*.webm
+*.gif
+.DS_Store
+Thumbs.db
