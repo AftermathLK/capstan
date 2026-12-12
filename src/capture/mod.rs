@@ -202,4 +202,48 @@ mod tests {
         assert_eq!(buf3.as_ptr(), recycled_ptr);
         assert_ne!(original_ptr, std::ptr::null());
     }
+
+    #[test]
+    fn frame_buffer_pool_stabilizes_under_sustained_backpressure() {
+        use std::collections::HashSet;
+
+        let pool = FrameBufferPool::new(8);
+        let (tx, rx) = crossbeam_channel::bounded::<Arc<Vec<u8>>>(4);
+
+        let consumer_pool = pool.clone();
+        let consumer = std::thread::spawn(move || {
+            let mut consumed = 0usize;
+            while let Ok(frame) = rx.recv() {
+                // Simulate slower downstream encoder write
+                if consumed.is_multiple_of(8) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                consumed += 1;
+                consumer_pool.recycle(frame);
+            }
+            consumed
+        });
+
+        let mut unique_ptrs = HashSet::new();
+        let mut dropped = 0usize;
+        for _ in 0..400 {
+            let buf = pool.acquire(16 * 1024);
+            unique_ptrs.insert(buf.as_ptr() as usize);
+            let shared = Arc::new(buf);
+            if let Err(crossbeam_channel::TrySendError::Full(rejected)) = tx.try_send(shared) {
+                dropped += 1;
+                pool.recycle(rejected);
+            }
+        }
+        drop(tx);
+
+        let consumed = consumer.join().expect("consumer panicked");
+        assert!(consumed > 0, "consumer should process frames");
+        assert!(
+            unique_ptrs.len() <= 16,
+            "buffer pool should stabilize allocations under backpressure (saw {} unique buffers across 400 frames, {} dropped)",
+            unique_ptrs.len(),
+            dropped
+        );
+    }
 }

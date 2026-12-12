@@ -375,7 +375,6 @@ impl Drop for FfmpegSession {
 
 impl EncoderSession for FfmpegSession {
     fn finish(mut self: Box<Self>) -> Result<EncoderSummary> {
-        self.finished = true;
         let active_duration = self.clock.elapsed_active();
 
         // 1. Wait for pacer to observe video_rx disconnect and drop pipe_tx.
@@ -397,6 +396,10 @@ impl EncoderSession for FfmpegSession {
         if let Some(handle) = self.stderr_thread.take() {
             let _ = handle.join();
         }
+
+        // Mark finished only after all threads are joined and ffmpeg has exited,
+        // so Drop still acts as a safety net on any early error or panic above.
+        self.finished = true;
 
         if !status.success() {
             let recent_err = self.stderr_lines.lock().join("\n");
