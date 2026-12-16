@@ -9,7 +9,7 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use parking_lot::Mutex;
 use tracing::{info, warn};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::ui::icon::tray_icon_for_status;
 
@@ -80,6 +80,7 @@ impl TrayAndHotkeys {
             .and_then(|icon| {
                 TrayIconBuilder::new()
                     .with_menu(Box::new(menu))
+                    .with_menu_on_left_click(false)
                     .with_tooltip("Capstan — Idle")
                     .with_icon(icon)
                     .build()
@@ -143,7 +144,12 @@ impl TrayAndHotkeys {
                         }
                         recv(tray_rx) -> msg => {
                             msg.ok().and_then(|ev| {
-                                if matches!(ev, TrayIconEvent::Click { button: MouseButton::Left, .. }) {
+                                // Windows sends both down and up for a single click.
+                                if matches!(ev, TrayIconEvent::Click {
+                                    button: MouseButton::Left,
+                                    button_state: MouseButtonState::Up,
+                                    ..
+                                }) {
                                     Some(ShellCommand::ToggleWindowVisibility)
                                 } else {
                                     None
@@ -162,10 +168,10 @@ impl TrayAndHotkeys {
                             unsafe {
                                 use windows::Win32::Foundation::HWND;
                                 use windows::Win32::UI::WindowsAndMessaging::{
-                                    IsWindowVisible, ShowWindow, SW_SHOWNOACTIVATE,
+                                    IsIconic, IsWindowVisible, ShowWindow, SW_SHOWNOACTIVATE,
                                 };
                                 let hwnd = HWND(h as *mut _);
-                                if !IsWindowVisible(hwnd).as_bool() {
+                                if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
                                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                                 }
                             }
@@ -280,6 +286,10 @@ impl TrayAndHotkeys {
             };
             let _ = tray.set_tooltip(Some(tip));
         }
+    }
+
+    pub fn has_tray(&self) -> bool {
+        self.tray.is_some()
     }
 
     /// Drains all pending global hotkey and system tray events without blocking.
