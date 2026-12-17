@@ -485,15 +485,7 @@ impl CapstanApp {
         let is_busy = self.recording.is_some() || self.countdown.is_active();
 
         ui.horizontal(|ui| {
-            // The source icon includes a white margin outside its rounded corners.
-            ui.add(
-                egui::Image::new((self.logo.id(), egui::Vec2::splat(30.0)))
-                    .uv(egui::Rect::from_min_max(
-                        egui::pos2(0.11, 0.11),
-                        egui::pos2(0.89, 0.89),
-                    ))
-                    .corner_radius(9.0_f32),
-            );
+            ui.add(egui::Image::new((self.logo.id(), egui::Vec2::splat(30.0))));
             ui.label(
                 egui::RichText::new("Capstan")
                     .size(20.0)

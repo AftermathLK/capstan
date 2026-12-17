@@ -57,3 +57,27 @@ pub fn tray_icon_for_status(status: TrayStatus) -> Result<TrayIconImage> {
     TrayIconImage::from_rgba(rgba.into_raw(), 32, 32)
         .map_err(|e| anyhow!("TrayIconImage::from_rgba failed: {e}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn taskbar_icon_has_clear_corners_and_no_white_margin() {
+        let icon = window_icon();
+        let size = icon.width as usize;
+        assert_eq!((icon.width, icon.height), (64, 64));
+        let pixel = |x: usize, y: usize| {
+            let start = 4 * (y * size + x);
+            &icon.rgba[start..start + 4]
+        };
+        for edge in [0, size - 1] {
+            assert_eq!(pixel(edge, 0)[3], 0);
+            assert_eq!(pixel(edge, size - 1)[3], 0);
+            for side in [pixel(edge, size / 2), pixel(size / 2, edge)] {
+                assert_eq!(side[3], 255);
+                assert!(side[..3].iter().all(|&channel| channel < 128));
+            }
+        }
+    }
+}
