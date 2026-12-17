@@ -70,7 +70,7 @@ impl QuickTrimState {
         egui::Frame::NONE
             .fill(BG_CARD)
             .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(8.0_f32)
+            .corner_radius(14.0_f32)
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -109,7 +109,7 @@ impl QuickTrimState {
                         bar_rect.bottom(),
                     ),
                 );
-                painter.rect_filled(active_rect, 3.0, egui::Color32::from_rgb(70, 185, 245));
+                painter.rect_filled(active_rect, 3.0, ACCENT_CYAN);
 
                 // Start / End sliders
                 let max_start = (self.end_secs - 0.2).max(0.0);
@@ -167,7 +167,7 @@ impl QuickTrimState {
 
                 match self.preset {
                     ExportPresetUi::TargetSizeMp4 => {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("Cap:");
                             for preset_mb in [10.0_f64, 25.0, 50.0] {
                                 if ui
@@ -199,7 +199,7 @@ impl QuickTrimState {
                         ));
                     }
                     ExportPresetUi::PaletteGif => {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("FPS:");
                             for f in [10u32, 15, 20] {
                                 ui.selectable_value(&mut self.gif_fps, f, format!("{f}"));
@@ -217,7 +217,7 @@ impl QuickTrimState {
                 ui.add_space(6.0);
                 let trim_range = is_trimmed.then_some((self.start_secs, self.end_secs));
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let can_export = ffmpeg_path.is_some() && !busy;
                     if ui
                         .add_enabled(

@@ -41,7 +41,6 @@ impl CountdownState {
     pub fn start(
         &mut self,
         monitor: Option<&MonitorInfo>,
-        main_hwnd: Option<isize>,
         egui_ctx: egui::Context,
     ) {
         if self.active {
@@ -54,8 +53,9 @@ impl CountdownState {
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.result_rx = Some(rx);
         self.active = true;
-        self.cancel_flag.store(false, Ordering::Release);
-        self.active_hwnd.store(0, Ordering::Release);
+        // A cancelled overlay can still be tearing down when another starts.
+        self.cancel_flag = Arc::new(AtomicBool::new(false));
+        self.active_hwnd = Arc::new(AtomicIsize::new(0));
 
         let cancel = Arc::clone(&self.cancel_flag);
         let hwnd_slot = Arc::clone(&self.active_hwnd);
@@ -76,15 +76,6 @@ impl CountdownState {
                     }
                 };
                 let _ = tx.send(outcome);
-                // Wake the main window if it was minimized so update() handles countdown completion immediately.
-                #[cfg(windows)]
-                if let Some(h) = main_hwnd {
-                    unsafe {
-                        use windows::Win32::Foundation::HWND;
-                        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
-                        let _ = ShowWindow(HWND(h as *mut _), SW_SHOWNOACTIVATE);
-                    }
-                }
                 egui_ctx.request_repaint();
             });
     }

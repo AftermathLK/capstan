@@ -80,6 +80,7 @@ fn main() -> Result<()> {
         );
     }
 
+    let config = config::AppConfig::load_or_default();
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
@@ -87,15 +88,18 @@ fn main() -> Result<()> {
             .with_icon(ui::icon::window_icon())
             .with_decorations(false)
             .with_always_on_top()
-            .with_inner_size([ui::controls::DOCK_WIDTH, ui::controls::DOCK_HEIGHT])
-            .with_min_inner_size([ui::controls::DOCK_WIDTH, ui::controls::DOCK_HEIGHT]),
+            // Native border resizing enforces Windows' minimum tracking width.
+            // The dock handles its own bottom-left grip, even at widths under 136 px.
+            .with_resizable(false)
+            .with_maximize_button(false)
+            .with_inner_size(ui::layout::window_size(&config, false)),
         ..Default::default()
     };
 
     eframe::run_native(
         "Capstan",
         options,
-        Box::new(|cc| Ok(Box::new(ui::CapstanApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(ui::CapstanApp::new(cc, config)))),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {e}"))
 }

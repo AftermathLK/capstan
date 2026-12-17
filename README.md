@@ -29,11 +29,14 @@ Most screen recorders are either bloated Electron/WebView wrappers or heavy broa
 ### Capture & Framing
 - **Full Monitor Capture** with multi-monitor display selection.
 - **Window Capture** to cleanly record a specific application window.
-- **Live Cropped Region Capture:** Transparent, non-dimmed click-and-drag overlay over your live desktop (`UpdateLayeredWindow`)—no frozen screenshot, no grey-out—with aspect-ratio presets (`[1] Freeform`, `[2] 16:9`, `[3] 9:16`, `[4] 1:1`) and live pixel dimension readouts.
-- **Self-Exclusion:** Automatically excludes the hovering vertical dock and countdown from captured frames via `WDA_EXCLUDEFROMCAPTURE`.
+- **Live region capture** keeps the desktop and dock visible. The outline and dimensions follow the pointer one pixel at a time. Press `1` for freeform, `2` for 16:9, `3` for 9:16 or `4` for square. Release to confirm or use Esc or right-click to cancel. On release, Capstan rounds odd widths and heights down by one pixel for video encoding.
+- **Capture exclusion** uses `WDA_EXCLUDEFROMCAPTURE` by default when the dock can overlap the recorded area. The recording panel shows whether the dock is outside the selected region or excluded by Windows.
 
 ### Vertical Floating Micro-Dock & Controls
-- **Always-On-Top Vertical Micro-Dock:** Draggable dark-navy vertical dock automatically snapped to the right edge of your screen with crisp vector icons (Record/Stop + live timer, Pause/Resume, Select Region, Monitor/Window toggle, System Audio & Mic toggles with live micro-VU bars, expandable Settings/Trim drawer, Snap Right, and Minimize to Tray).
+- **Compact, resizable dock** with a dark Material-inspired theme, coral Record button and mint highlights for active controls. The timer and audio meters have dedicated space so the controls stay in place when recording starts.
+- **Move and resize** by dragging the dots at the top or the diagonal grip at the bottom left. Double-click the dots to snap to the right edge. Double-click the resize grip to reset the current view to its default size. The dock starts at 52 × 368 logical pixels and shrinks to 44 × 312. Capstan remembers the dock and Settings sizes separately.
+- **Visibility during recording** is controlled by **Settings → Recording → Keep dock visible while recording**. This is on by default, including when recording starts from the tray. Use the minus button to hide the dock manually, left-click the tray icon to toggle it, or right-click for the recording menu.
+- **Region selection** leaves the dock on screen. When the dock is clear of the crop, Capstan can leave it visible without asking Windows to hide it from capture. If the dock disappears on a mirrored or remote display, turn off **Settings → Recording → Exclude dock from video** and move it outside the region before recording.
 - **Drift-Free Pause / Resume:** A shared start/stop/pause-gated monotonic clock (`RecordingClock`) freezes and resumes video and all audio tracks in lockstep into a single continuous file.
 - **Auto-Stop Failsafe:** Configurable maximum active recording duration (default **30 minutes**, adjustable `Off` / `15m` / `30m` / `60m` / custom up to `480m`) monitored by a background watchdog so unattended recordings never fill your disk.
 - **Cursor & Visual Cues:** Toggleable cursor capture, soft cursor highlight halo, and left/right click-ripple animations.
@@ -75,9 +78,14 @@ winget install Gyan.FFmpeg
 # Run unit & live Win32 overlay tests
 cargo test
 
+# On an interactive Windows desktop, include picker timing and transparency checks
+cargo test --release --locked region_overlay -- --include-ignored --nocapture --test-threads=1
+
 # Run headless end-to-end verification (captures MKV + exercises all export pipelines)
 cargo run -- --self-test --duration 3 --with-audio --pause-test --test-postprocess
 ```
+
+The sustained drag test sends 120 single-pixel moves over one second. It counts updates submitted to Windows DirectComposition and measures the time to handle each message. The number of frames you see also depends on your display and the desktop compositor.
 
 ---
 
@@ -93,7 +101,7 @@ src/
 ├── audio/                   # AudioBackend trait, WASAPI loopback/mic, 20ms multi-track mixer
 ├── encoder/                 # EncoderBackend trait, HW encoder prober, named-pipe FFmpeg muxer
 ├── postprocess/             # Async worker: MKV->MP4 remux, quick-trim, 2-pass target-MB, WebM, GIF
-└── ui/                      # Vertical micro-dock, midnight theme, live region overlay, countdown, trim UI, tray/hotkeys
+└── ui/                      # Resizable dock, theme, live region overlay, countdown, trim UI, tray/hotkeys
 ```
 
 ---

@@ -22,6 +22,10 @@ pub struct AppConfig {
     pub click_ripples: bool,
     pub countdown_enabled: bool,
     pub hide_dock_on_record: bool,
+    pub exclude_dock_from_capture: bool,
+    /// Logical window sizes, kept separately so opening Settings never resizes the dock.
+    pub dock_size: [f32; 2],
+    pub settings_size: [f32; 2],
     pub auto_remux_mp4: bool,
     /// Auto-stop failsafe in active recording minutes (0 = disabled / unlimited).
     pub max_recording_minutes: u32,
@@ -57,6 +61,9 @@ impl Default for AppConfig {
             click_ripples: true,
             countdown_enabled: true,
             hide_dock_on_record: false,
+            exclude_dock_from_capture: true,
+            dock_size: [52.0, 368.0],
+            settings_size: [448.0, 468.0],
             auto_remux_mp4: true,
             max_recording_minutes: 30,
             hotkey_start_stop: "Ctrl+Shift+R".to_string(),
@@ -86,7 +93,9 @@ impl AppConfig {
         if self.max_recording_minutes == 0 {
             None
         } else {
-            Some(Duration::from_secs(u64::from(self.max_recording_minutes) * 60))
+            Some(Duration::from_secs(
+                u64::from(self.max_recording_minutes) * 60,
+            ))
         }
     }
 
@@ -136,8 +145,21 @@ impl AppConfig {
                 self.output_dir.display()
             )
         })?;
-        let ts = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
-        Ok(self.output_dir.join(format!("Capstan_{ts}.mkv")))
+        let ts = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+        self.available_output_path(&ts)
+    }
+
+    fn available_output_path(&self, timestamp: &str) -> Result<PathBuf> {
+        // Two quick starts can share a timestamp. Our FFmpeg commands allow overwrites,
+        // so check both the recording and its automatic MP4 copy.
+        let stem = format!("Capstan_{timestamp}");
+        let mut path = self.output_dir.join(format!("{stem}.mkv"));
+        let mut suffix = 2;
+        while path.try_exists()? || path.with_extension("mp4").try_exists()? {
+            path = self.output_dir.join(format!("{stem}_{suffix}.mkv"));
+            suffix += 1;
+        }
+        Ok(path)
     }
 }
 
@@ -146,12 +168,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quick_restarts_do_not_reuse_recordings_or_mp4_copies() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("capstan-names-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let cfg = AppConfig {
+            output_dir: dir.clone(),
+            ..AppConfig::default()
+        };
+        let mkv = cfg.available_output_path("test")?;
+        fs::write(&mkv, b"first")?;
+        let mp4 = cfg.available_output_path("test")?.with_extension("mp4");
+        fs::write(&mp4, b"second")?;
+        let next = cfg.available_output_path("test")?;
+        fs::remove_file(mkv)?;
+        fs::remove_file(mp4)?;
+        fs::remove_dir(&dir)?;
+        assert_eq!(next, dir.join("Capstan_test_3.mkv"));
+        Ok(())
+    }
+
+    #[test]
     fn max_recording_duration_respects_zero_and_minutes() {
         let mut cfg = AppConfig::default();
-        assert_eq!(cfg.max_recording_duration(), Some(Duration::from_secs(30 * 60)));
+        assert_eq!(
+            cfg.max_recording_duration(),
+            Some(Duration::from_secs(30 * 60))
+        );
         cfg.max_recording_minutes = 0;
         assert_eq!(cfg.max_recording_duration(), None);
         cfg.max_recording_minutes = 45;
-        assert_eq!(cfg.max_recording_duration(), Some(Duration::from_secs(45 * 60)));
+        assert_eq!(
+            cfg.max_recording_duration(),
+            Some(Duration::from_secs(45 * 60))
+        );
     }
 }
