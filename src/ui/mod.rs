@@ -1107,9 +1107,12 @@ impl eframe::App for CapstanApp {
             }
         }
 
-        let repaint_ms = if self.recording.is_some()
+        let repaint_ms = if self.region_overlay.open {
+            // The native picker wakes egui on completion. Only poll as a
+            // fallback if its worker disconnects before it can notify us.
+            500
+        } else if self.recording.is_some()
             || self.countdown.is_active()
-            || self.region_overlay.open
             || self.probe_rx.is_some()
         {
             50
