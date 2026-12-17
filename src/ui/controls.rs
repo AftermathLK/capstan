@@ -17,6 +17,7 @@ pub enum DockAction {
     ToggleMic,
     ToggleSystemAudio,
     ToggleSettings,
+    Move,
     SnapRight,
     MinimizeToTray,
 }
@@ -24,7 +25,6 @@ pub enum DockAction {
 #[allow(clippy::too_many_arguments)]
 pub fn show_vertical_dock(
     ui: &mut egui::Ui,
-    ctx: &egui::Context,
     recording: Option<&ActiveRecording>,
     countdown_active: bool,
     encoder_ready: bool,
@@ -37,7 +37,7 @@ pub fn show_vertical_dock(
     let bounds = ui.max_rect();
     let grip = paint_drag_grip(ui);
     if grip.drag_started() {
-        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        action = DockAction::Move;
     }
     if grip.double_clicked() {
         action = DockAction::SnapRight;

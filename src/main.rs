@@ -88,10 +88,11 @@ fn main() -> Result<()> {
             .with_icon(ui::icon::window_icon())
             .with_decorations(false)
             .with_always_on_top()
-            .with_resizable(true)
-            .with_inner_size(ui::layout::window_size(&config, false))
-            .with_min_inner_size(ui::layout::DOCK_MIN)
-            .with_max_inner_size(ui::layout::DOCK_MAX),
+            // Native border resizing enforces Windows' minimum tracking width.
+            // The dock handles its own bottom-left grip, even at widths under 136 px.
+            .with_resizable(false)
+            .with_maximize_button(false)
+            .with_inner_size(ui::layout::window_size(&config, false)),
         ..Default::default()
     };
 

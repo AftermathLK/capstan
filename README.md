@@ -30,12 +30,13 @@ Most screen recorders are either bloated Electron/WebView wrappers or heavy broa
 - **Full Monitor Capture** with multi-monitor display selection.
 - **Window Capture** to cleanly record a specific application window.
 - **Live Cropped Region Capture:** Transparent, non-dimmed click-and-drag overlay over your live desktop (`UpdateLayeredWindow`)—no frozen screenshot, no grey-out—with aspect-ratio presets (`[1] Freeform`, `[2] 16:9`, `[3] 9:16`, `[4] 1:1`) and live pixel dimension readouts.
-- **Capture exclusion** keeps the floating dock and countdown out of recorded frames on Windows versions that support `WDA_EXCLUDEFROMCAPTURE`. The recording panel reports whether Windows accepted the request.
+- **Capture exclusion** uses `WDA_EXCLUDEFROMCAPTURE` by default when the dock can overlap the recorded area. The recording panel shows whether the dock is outside the selected region or excluded by Windows.
 
 ### Vertical Floating Micro-Dock & Controls
 - **Compact, resizable dock** with a dark Material-inspired theme, coral Record button and mint highlights for active controls. The timer and audio meters have dedicated space so the controls stay in place when recording starts.
-- **Move and resize** by dragging the dots at the top or the diagonal grip at the bottom left. Double-click the dots to snap to the right edge. The dock starts at 52 × 368 logical pixels and shrinks to 44 × 312. Capstan remembers the dock and Settings sizes separately.
+- **Move and resize** by dragging the dots at the top or the diagonal grip at the bottom left. Double-click the dots to snap to the right edge. Double-click the resize grip to reset the current view to its default size. The dock starts at 52 × 368 logical pixels and shrinks to 44 × 312. Capstan remembers the dock and Settings sizes separately.
 - **Visibility during recording** is controlled by **Settings → Recording → Keep dock visible while recording**. This is on by default, including when recording starts from the tray. Use the minus button to hide the dock manually, left-click the tray icon to toggle it, or right-click for the recording menu.
+- **Region selection** leaves the dock on screen. When the dock is clear of the crop, Capstan can leave it visible without asking Windows to hide it from capture. If the dock disappears on a mirrored or remote display, turn off **Settings → Recording → Exclude dock from video** and move it outside the region before recording.
 - **Drift-Free Pause / Resume:** A shared start/stop/pause-gated monotonic clock (`RecordingClock`) freezes and resumes video and all audio tracks in lockstep into a single continuous file.
 - **Auto-Stop Failsafe:** Configurable maximum active recording duration (default **30 minutes**, adjustable `Off` / `15m` / `30m` / `60m` / custom up to `480m`) monitored by a background watchdog so unattended recordings never fill your disk.
 - **Cursor & Visual Cues:** Toggleable cursor capture, soft cursor highlight halo, and left/right click-ripple animations.

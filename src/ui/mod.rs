@@ -64,10 +64,11 @@ pub struct CapstanApp {
     status_error: Option<String>,
     hotkey_status: Option<String>,
     output_dir_edit: String,
+    exclusion_requested: bool,
     excluded_from_capture: bool,
     main_hwnd: Option<isize>,
     frame_count: u64,
-    window_visible: bool,
+    window_visible: Arc<AtomicBool>,
     settings_open: bool,
     region_overlay: RegionOverlayState,
     countdown: CountdownState,
@@ -77,7 +78,7 @@ pub struct CapstanApp {
     postprocess_status: Option<String>,
     quick_trim: QuickTrimState,
     auto_stop_triggered: Arc<AtomicBool>,
-    auto_stop_cancel: Option<Arc<AtomicBool>>,
+    watchdog_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl CapstanApp {
@@ -138,10 +139,11 @@ impl CapstanApp {
             status_error: None,
             hotkey_status: None,
             output_dir_edit,
+            exclusion_requested: false,
             excluded_from_capture: false,
             main_hwnd,
             frame_count: 0,
-            window_visible: true,
+            window_visible: Arc::new(AtomicBool::new(true)),
             settings_open: false,
             region_overlay: RegionOverlayState::new(),
             countdown: CountdownState::new(),
@@ -151,7 +153,7 @@ impl CapstanApp {
             postprocess_status: None,
             quick_trim: QuickTrimState::new(),
             auto_stop_triggered: Arc::new(AtomicBool::new(false)),
-            auto_stop_cancel: None,
+            watchdog_cancel: None,
         }
     }
 
@@ -201,7 +203,34 @@ impl CapstanApp {
         }
     }
 
+    // A crop outside the dock already omits it. Avoid changing display affinity
+    // there, since some Windows display paths also suppress excluded windows.
+    fn dock_outside_region(&self) -> bool {
+        if self.mode != CaptureModeUi::CroppedRegion {
+            return false;
+        }
+        let Some(monitor) = self.monitors.get(self.selected_monitor) else {
+            return false;
+        };
+        let Some(dock) = self.main_hwnd.and_then(layout::physical_window_rect) else {
+            return false;
+        };
+        layout::outside_crop(dock, monitor, self.crop)
+    }
+
+    fn protect_dock_motion(&mut self) {
+        if self.recording.is_some() {
+            self.set_capture_exclusion(true);
+        }
+    }
+
     fn set_capture_exclusion(&mut self, exclude: bool) {
+        let exclude = exclude && self.config.exclude_dock_from_capture;
+        // Avoid retrying an unsupported affinity request on every repaint.
+        if self.exclusion_requested == exclude {
+            return;
+        }
+        self.exclusion_requested = exclude;
         if let Some(hwnd) = self.main_hwnd {
             match set_window_capture_exclusion(hwnd, exclude) {
                 Ok(()) => self.excluded_from_capture = exclude,
@@ -210,7 +239,8 @@ impl CapstanApp {
         }
     }
 
-    fn snap_dock_right(&self, ctx: &egui::Context) {
+    fn snap_dock_right(&mut self, ctx: &egui::Context) {
+        self.protect_dock_motion();
         if let Some(monitor) = self
             .monitors
             .get(self.selected_monitor)
@@ -225,6 +255,7 @@ impl CapstanApp {
 
     fn set_settings_open(&mut self, ctx: &egui::Context, open: bool) {
         if self.settings_open != open {
+            self.protect_dock_motion();
             self.settings_open = open;
             layout::toggle_drawer(ctx, &self.config, open, &self.monitors);
         }
@@ -237,7 +268,7 @@ impl CapstanApp {
 
         if self.config.countdown_enabled {
             let mon = self.monitors.get(self.selected_monitor);
-            self.countdown.start(mon, self.main_hwnd, ctx.clone());
+            self.countdown.start(mon, ctx.clone());
         } else {
             self.start_recording_now(ctx);
         }
@@ -255,34 +286,25 @@ impl CapstanApp {
             return;
         };
 
-        // Exclude our hovering micro-dock from WGC capture right before capture begins.
-        self.set_capture_exclusion(true);
+        self.set_capture_exclusion(!self.dock_outside_region());
 
         match self.engine.start_recording(&self.config, target, None) {
             Ok(active) => {
-                // Arm background auto-stop failsafe watchdog if configured (> 0 min).
-                self.auto_stop_triggered.store(false, Ordering::Release);
-                if let Some(old_cancel) = self.auto_stop_cancel.take() {
-                    old_cancel.store(true, Ordering::Release);
-                }
-                if let Some(limit) = self.config.max_recording_duration() {
-                    let cancel = Arc::new(AtomicBool::new(false));
-                    self.auto_stop_cancel = Some(Arc::clone(&cancel));
-                    spawn_autostop_watchdog(
-                        Arc::clone(&active.clock),
-                        limit,
-                        Arc::clone(&self.auto_stop_triggered),
-                        cancel,
-                        self.main_hwnd,
-                        ctx.clone(),
-                    );
-                }
-
+                self.set_main_window_visible(ctx, !self.config.hide_dock_on_record);
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.watchdog_cancel = Some(Arc::clone(&cancel));
+                self.auto_stop_triggered = Arc::new(AtomicBool::new(false));
+                spawn_recording_watchdog(
+                    Arc::clone(&active.clock),
+                    self.config.max_recording_duration(),
+                    Arc::clone(&self.auto_stop_triggered),
+                    cancel,
+                    self.main_hwnd,
+                    Arc::clone(&self.window_visible),
+                    ctx.clone(),
+                );
                 self.recording = Some(active);
                 self.tray_hotkeys.set_status(TrayStatus::Recording);
-                // A hotkey can start capture while minimized or in the tray.
-                // WGC exclusion and desktop visibility are independent.
-                self.set_main_window_visible(ctx, !self.config.hide_dock_on_record);
             }
             Err(e) => {
                 error!("Failed to start recording: {e:#}");
@@ -296,7 +318,7 @@ impl CapstanApp {
 
     fn stop_recording(&mut self, ctx: Option<&egui::Context>) {
         self.countdown.cancel();
-        if let Some(cancel) = self.auto_stop_cancel.take() {
+        if let Some(cancel) = self.watchdog_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
         self.auto_stop_triggered.store(false, Ordering::Release);
@@ -358,17 +380,17 @@ impl CapstanApp {
             return;
         }
         if let Some(mon) = self.monitors.get(self.selected_monitor).cloned() {
-            self.region_overlay
-                .open_for_monitor(&mon, self.main_hwnd, ctx.clone());
+            self.region_overlay.open_for_monitor(&mon, ctx.clone());
         }
     }
 
     fn set_main_window_visible(&mut self, ctx: &egui::Context, visible: bool) {
-        self.window_visible = visible || !self.tray_hotkeys.has_tray();
+        let visible = visible || !self.tray_hotkeys.has_tray();
+        self.window_visible.store(visible, Ordering::Release);
         if let Some(hwnd) = self.main_hwnd {
-            set_dock_visibility(hwnd, self.window_visible);
+            set_dock_visibility(hwnd, visible);
         } else {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(self.window_visible));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
         }
         ctx.request_repaint();
     }
@@ -418,6 +440,10 @@ impl CapstanApp {
                 let next = !self.settings_open;
                 self.set_settings_open(ctx, next);
             }
+            DockAction::Move => {
+                self.protect_dock_motion();
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
             DockAction::SnapRight => self.snap_dock_right(ctx),
             DockAction::MinimizeToTray => {
                 self.set_settings_open(ctx, false);
@@ -439,11 +465,11 @@ impl CapstanApp {
                 ShellCommand::TogglePause => {
                     self.toggle_pause();
                     // The shell bridge wakes hidden windows to process commands.
-                    self.set_main_window_visible(ctx, self.window_visible);
+                    self.set_main_window_visible(ctx, self.window_visible.load(Ordering::Acquire));
                 }
                 ShellCommand::SelectRegion => self.open_region_selector(ctx),
                 ShellCommand::ToggleWindowVisibility => {
-                    let next = !self.window_visible;
+                    let next = !self.window_visible.load(Ordering::Acquire);
                     self.set_main_window_visible(ctx, next);
                 }
                 ShellCommand::Quit => {
@@ -578,7 +604,11 @@ impl CapstanApp {
                                 .color(TEXT_MUTED),
                             );
                         });
-                        if self.excluded_from_capture {
+                        if self.dock_outside_region() {
+                            ui.label(egui::RichText::new("Dock outside the recorded region").small().color(ACCENT_GREEN));
+                        } else if !self.config.exclude_dock_from_capture {
+                            ui.label(egui::RichText::new("Dock exclusion is off").small().color(ACCENT_AMBER));
+                        } else if self.excluded_from_capture {
                             ui.label(
                                 egui::RichText::new("Dock excluded from capture")
                                     .small()
@@ -801,6 +831,10 @@ impl CapstanApp {
                             .changed()
                         {
                             self.config.hide_dock_on_record = !keep_visible;
+                        }
+                        ui.checkbox(&mut self.config.exclude_dock_from_capture, "Exclude dock from video");
+                        if !self.config.exclude_dock_from_capture {
+                            ui.label(egui::RichText::new("The dock can appear in the video if it overlaps the captured area.").small().color(ACCENT_AMBER));
                         }
                         ui.checkbox(&mut self.config.countdown_enabled, "3-second countdown");
                         ui.checkbox(&mut self.config.auto_remux_mp4, "Also save an MP4 copy");
@@ -1084,6 +1118,15 @@ impl eframe::App for CapstanApp {
         };
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
 
+        // Restore the ordinary desktop presentation after a drag or drawer
+        // change finishes outside the crop. Never drop protection mid-drag.
+        if self.recording.is_some()
+            && self.mode == CaptureModeUi::CroppedRegion
+            && !ctx.input(|i| i.pointer.any_down())
+        {
+            let exclude = !self.dock_outside_region();
+            self.set_capture_exclusion(exclude);
+        }
         self.process_shell_commands(ctx);
 
         // Enforce auto-stop failsafe if triggered by the watchdog thread.
@@ -1163,7 +1206,7 @@ impl eframe::App for CapstanApp {
             .fill(BG_PANEL)
             .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE));
 
-        // Use the full width when collapsed, including during a native resize.
+        let mut resize = None;
         let mut dock_action = DockAction::None;
         let dock_width = if self.settings_open {
             layout::window_size(&self.config, false).x
@@ -1181,7 +1224,6 @@ impl eframe::App for CapstanApp {
             .show(ctx, |ui| {
                 dock_action = show_vertical_dock(
                     ui,
-                    ctx,
                     self.recording.as_ref(),
                     self.countdown.is_active(),
                     self.engine.probe.is_some(),
@@ -1191,7 +1233,7 @@ impl eframe::App for CapstanApp {
                     &self.config,
                 );
                 if !self.settings_open {
-                    layout::resize_grip(ui);
+                    resize = layout::resize_grip(ui, false);
                 }
             });
 
@@ -1206,7 +1248,7 @@ impl eframe::App for CapstanApp {
                 }))
                 .show(ctx, |ui| {
                     self.show_settings_drawer(ui, ctx);
-                    layout::resize_grip(ui);
+                    resize = layout::resize_grip(ui, true);
                 });
         } else {
             // Keep central panel minimal/zero-width when collapsed to pure vertical micro-dock
@@ -1215,6 +1257,12 @@ impl eframe::App for CapstanApp {
                 .show(ctx, |_ui| {});
         }
 
+        if let (Some(size), Some(hwnd)) = (resize, self.main_hwnd) {
+            self.protect_dock_motion();
+            if let Err(e) = layout::apply_resize(hwnd, size, ctx.pixels_per_point()) {
+                warn!("Dock resize failed: {e}");
+            }
+        }
         if dock_action != DockAction::None {
             self.handle_dock_action(ctx, dock_action);
         }
@@ -1227,7 +1275,7 @@ impl eframe::App for CapstanApp {
     }
 }
 
-// Shell and countdown threads can show the HWND outside winit, so its cached
+// The shell bridge can show the HWND outside winit, so its cached
 // visibility and window level may already be stale.
 fn set_dock_visibility(raw: isize, visible: bool) {
     use windows::Win32::Foundation::HWND;
@@ -1238,7 +1286,7 @@ fn set_dock_visibility(raw: isize, visible: bool) {
     let hwnd = HWND(raw as *mut _);
     unsafe {
         if visible {
-            if IsIconic(hwnd).as_bool() {
+            if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
             // Keep keyboard focus in the recorded app.
@@ -1307,37 +1355,49 @@ fn spawn_async_probe() -> Receiver<Result<ProbeReport>> {
     rx
 }
 
-fn spawn_autostop_watchdog(
+// A minimized window can stop receiving eframe updates. Check the native
+// state from the existing recording watchdog, even with auto-stop disabled.
+fn repair_dock_if_needed(raw: isize, visible: &AtomicBool) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, IsIconic, IsWindowVisible, GWL_EXSTYLE, WS_EX_TOPMOST,
+    };
+    let hwnd = HWND(raw as *mut _);
+    let lost = unsafe {
+        IsIconic(hwnd).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0
+    };
+    if lost && visible.load(Ordering::Acquire) {
+        set_dock_visibility(raw, true);
+    }
+}
+
+fn spawn_recording_watchdog(
     clock: Arc<crate::clock::RecordingClock>,
-    limit: Duration,
+    limit: Option<Duration>,
     triggered: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     main_hwnd: Option<isize>,
+    visible: Arc<AtomicBool>,
     egui_ctx: egui::Context,
 ) {
     let _ = thread::Builder::new()
-        .name("capstan-autostop-watchdog".into())
+        .name("capstan-recording-watchdog".into())
         .spawn(move || {
             while !cancel.load(Ordering::Acquire) {
-                if clock.elapsed_active() >= limit {
+                if limit.is_some_and(|limit| clock.elapsed_active() >= limit) {
                     triggered.store(true, Ordering::Release);
-                    #[cfg(windows)]
                     if let Some(h) = main_hwnd {
-                        unsafe {
-                            use windows::Win32::Foundation::HWND;
-                            use windows::Win32::UI::WindowsAndMessaging::{
-                                IsWindowVisible, ShowWindow, SW_SHOWNOACTIVATE,
-                            };
-                            let hwnd = HWND(h as *mut _);
-                            if !IsWindowVisible(hwnd).as_bool() {
-                                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                            }
-                        }
+                        set_dock_visibility(h, true);
                     }
                     egui_ctx.request_repaint();
                     break;
                 }
-                thread::sleep(Duration::from_millis(500));
+                if let Some(h) = main_hwnd {
+                    repair_dock_if_needed(h, &visible);
+                }
+                thread::sleep(Duration::from_millis(350));
             }
         });
 }
@@ -1375,24 +1435,26 @@ fn draw_vu_bar(ui: &mut egui::Ui, level: f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::set_dock_visibility;
+    use super::{layout, repair_dock_if_needed, set_dock_visibility, AtomicBool};
+    use eframe::egui::vec2;
     use windows::core::w;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GetWindowLongW, IsIconic, IsWindowVisible, ShowWindow,
-        GWL_EXSTYLE, SW_SHOWMINNOACTIVE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_POPUP,
+        CreateWindowExW, DestroyWindow, GetWindowLongW, IsIconic, IsWindowVisible, SetWindowPos,
+        ShowWindow, GWL_EXSTYLE, HWND_NOTOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SW_SHOWMINNOACTIVE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     #[test]
-    fn dock_restores_from_tray_and_minimized_states_as_topmost() {
+    fn dock_resizes_below_windows_tracking_width_and_recovers_unless_hidden() {
         unsafe {
             let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                // Match the topmost style Capstan requests at window creation.
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
                 w!("STATIC"),
                 w!("Dock visibility test"),
                 WS_POPUP,
-                0,
-                0,
+                150,
+                30,
                 2,
                 2,
                 None,
@@ -1413,13 +1475,51 @@ mod tests {
             set_dock_visibility(raw, true);
             check_visible();
             set_dock_visibility(raw, false);
+            repair_dock_if_needed(raw, &AtomicBool::new(false));
             assert!(!IsWindowVisible(hwnd).as_bool());
-            set_dock_visibility(raw, true);
+            repair_dock_if_needed(raw, &AtomicBool::new(true));
+            check_visible();
+            SetWindowPos(
+                hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            )
+            .unwrap();
+            assert_eq!(
+                GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0,
+                0
+            );
+            // Windows can defer a z-order change during initial display. Exercise
+            // the same periodic repair as an active recording, with a deadline.
+            for _ in 0..3 {
+                repair_dock_if_needed(raw, &AtomicBool::new(true));
+                if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(350));
+            }
             check_visible();
             let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
             assert!(IsIconic(hwnd).as_bool());
-            set_dock_visibility(raw, true);
+            repair_dock_if_needed(raw, &AtomicBool::new(true));
             check_visible();
+            let anchor = layout::physical_window_rect(raw).unwrap().right_top();
+            for size in [
+                vec2(136.0, 414.0),
+                layout::DOCK_MIN,
+                layout::DOCK_MAX,
+                vec2(52.0, 368.0),
+            ] {
+                layout::apply_resize(raw, size, 1.0).unwrap();
+                let bounds = layout::physical_window_rect(raw).unwrap();
+                assert_eq!(bounds.size(), size);
+                assert_eq!(bounds.right_top(), anchor);
+                check_visible();
+            }
             DestroyWindow(hwnd).unwrap();
         }
     }

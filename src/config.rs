@@ -22,6 +22,7 @@ pub struct AppConfig {
     pub click_ripples: bool,
     pub countdown_enabled: bool,
     pub hide_dock_on_record: bool,
+    pub exclude_dock_from_capture: bool,
     /// Logical window sizes, kept separately so opening Settings never resizes the dock.
     pub dock_size: [f32; 2],
     pub settings_size: [f32; 2],
@@ -60,6 +61,7 @@ impl Default for AppConfig {
             click_ripples: true,
             countdown_enabled: true,
             hide_dock_on_record: false,
+            exclude_dock_from_capture: true,
             dock_size: [52.0, 368.0],
             settings_size: [448.0, 468.0],
             auto_remux_mp4: true,

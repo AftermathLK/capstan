@@ -71,7 +71,6 @@ impl RegionOverlayState {
     pub fn open_for_monitor(
         &mut self,
         monitor: &MonitorInfo,
-        main_hwnd: Option<isize>,
         egui_ctx: egui::Context,
     ) {
         if self.open {
@@ -93,10 +92,6 @@ impl RegionOverlayState {
             .spawn(move || {
                 #[cfg(windows)]
                 {
-                    if let Some(h) = main_hwnd {
-                        win32_overlay::minimize_window(h);
-                    }
-
                     win32_overlay::run_overlay_window(
                         mon,
                         tx,
@@ -105,14 +100,11 @@ impl RegionOverlayState {
                         paint_counter,
                     );
 
-                    if let Some(h) = main_hwnd {
-                        win32_overlay::restore_window(h);
-                    }
                     egui_ctx.request_repaint();
                 }
                 #[cfg(not(windows))]
                 {
-                    let _ = (mon, main_hwnd, hwnd_slot, cancel_flag, paint_counter);
+                    let _ = (mon, hwnd_slot, cancel_flag, paint_counter);
                     let _ = tx.send(RegionOverlayResult::Cancelled);
                     egui_ctx.request_repaint();
                 }
@@ -184,7 +176,7 @@ mod win32_overlay {
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
         GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
         SetWindowLongPtrW, ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW,
-        CS_VREDRAW, GWLP_USERDATA, HMENU, IDC_CROSS, MSG, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+        CS_VREDRAW, GWLP_USERDATA, HMENU, IDC_CROSS, MSG, SW_SHOW,
         ULW_ALPHA, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
         WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
         WS_EX_TOPMOST, WS_POPUP,
@@ -193,20 +185,6 @@ mod win32_overlay {
     const WHITE: u32 = 0x00FF_FFFF;
 
     static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
-
-    pub fn minimize_window(hwnd_raw: isize) {
-        unsafe {
-            let _ = ShowWindow(HWND(hwnd_raw as *mut _), SW_MINIMIZE);
-        }
-    }
-
-    pub fn restore_window(hwnd_raw: isize) {
-        unsafe {
-            let hwnd = HWND(hwnd_raw as *mut _);
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = SetForegroundWindow(hwnd);
-        }
-    }
 
     struct LayeredCanvas {
         dc: HDC,
