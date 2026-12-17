@@ -1107,20 +1107,6 @@ impl eframe::App for CapstanApp {
             }
         }
 
-        let repaint_ms = if self.region_overlay.open {
-            // The native picker wakes egui on completion. Only poll as a
-            // fallback if its worker disconnects before it can notify us.
-            500
-        } else if self.recording.is_some()
-            || self.countdown.is_active()
-            || self.probe_rx.is_some()
-        {
-            50
-        } else {
-            150
-        };
-        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
-
         // Restore the ordinary desktop presentation after a drag or drawer
         // change finishes outside the crop. Never drop protection mid-drag.
         if self.recording.is_some()
@@ -1268,6 +1254,15 @@ impl eframe::App for CapstanApp {
         }
         if dock_action != DockAction::None {
             self.handle_dock_action(ctx, dock_action);
+        }
+
+        // Keep the dock visible but let its GPU surface rest during selection.
+        // The picker and tray worker both wake egui when they need it.
+        if !self.region_overlay.open {
+            let active = self.recording.is_some()
+                || self.countdown.is_active()
+                || self.probe_rx.is_some();
+            ctx.request_repaint_after(Duration::from_millis(if active { 50 } else { 150 }));
         }
     }
 

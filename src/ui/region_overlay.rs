@@ -77,9 +77,19 @@ impl RegionOverlayState {
         let cancel_flag = Arc::clone(&self.cancel_flag);
         let paint_counter = Arc::new(AtomicU32::new(0));
 
-        let _ = thread::Builder::new()
+        // The picker wakes the dock on completion without periodic polling.
+        // Also wake it if spawning fails or the worker unwinds.
+        struct WakeDock(egui::Context);
+        impl Drop for WakeDock {
+            fn drop(&mut self) {
+                self.0.request_repaint();
+            }
+        }
+        let wake = WakeDock(egui_ctx);
+        let worker = thread::Builder::new()
             .name("capstan-region-overlay".into())
             .spawn(move || {
+                let _wake = wake;
                 #[cfg(windows)]
                 {
                     win32_overlay::run_overlay_window(
@@ -89,16 +99,17 @@ impl RegionOverlayState {
                         cancel_flag,
                         paint_counter,
                     );
-
-                    egui_ctx.request_repaint();
                 }
                 #[cfg(not(windows))]
                 {
                     let _ = (mon, hwnd_slot, cancel_flag, paint_counter);
                     let _ = tx.send(RegionOverlayResult::Cancelled);
-                    egui_ctx.request_repaint();
                 }
             });
+        if let Err(error) = worker {
+            tracing::warn!("Could not start the region picker: {error}");
+            self.cancel();
+        }
     }
 
     pub fn cancel(&mut self) {
@@ -142,292 +153,30 @@ impl RegionOverlayState {
 }
 
 #[cfg(windows)]
-mod win32_overlay {
-    use super::*;
-    use std::mem::size_of;
-    use std::sync::OnceLock;
-    use std::time::{Duration, Instant};
+mod preview;
 
+#[cfg(windows)]
+mod win32_overlay {
+    use super::preview::Preview;
+    use super::*;
+    use std::sync::OnceLock;
     use tracing::{debug, warn};
     use windows::core::w;
-    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
-    use windows::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
-        GdiFlush, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
-        BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER,
-        DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FONT_CHARSET, FONT_CLIP_PRECISION,
-        FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_SEMIBOLD, HBITMAP, HDC, HFONT, TRANSPARENT,
-    };
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        GetWindowLongPtrW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW,
-        SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage,
-        UpdateLayeredWindow, GWLP_USERDATA, IDC_CROSS, MSG, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-        ULW_ALPHA, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-        WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+        SetWindowLongPtrW, ShowWindow, TranslateMessage, GWLP_USERDATA, IDC_CROSS, MSG, SW_SHOW,
+        WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WNDCLASSW,
+        WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
-    const FRAME_INTERVAL: Duration = Duration::from_millis(16);
-    const PREVIEW_TIMER: usize = 1;
-    const INK: u32 = 0xFF1C_2127;
-    const MINT: u32 = 0xFF7C_E4D0;
-    const WHITE: u32 = 0xFFFF_FFFF;
-    const EDGE: i32 = 8;
-    const LABEL_HEIGHT: i32 = 34;
     static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
 
-    // The owner handles all input. Its owned popups pass input through, never
-    // activate and are destroyed by Windows when the owner is destroyed.
-    struct Surface {
-        hwnd: HWND,
-        dc: HDC,
-        bmp: HBITMAP,
-        bits: *mut u32,
-        width: i32,
-        height: i32,
-        visible: bool,
-    }
-
-    impl Surface {
-        unsafe fn new(owner: HWND, width: i32, height: i32) -> Option<Self> {
-            let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-                w!("STATIC"),
-                None,
-                WS_POPUP,
-                0,
-                0,
-                1,
-                1,
-                Some(owner),
-                None,
-                None,
-                None,
-            )
-            .ok()?;
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: width,
-                    biHeight: -height,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits = std::ptr::null_mut();
-            let bmp = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
-            let dc = CreateCompatibleDC(None);
-            if dc.is_invalid() || bits.is_null() {
-                let _ = DeleteObject(bmp.into());
-                if !dc.is_invalid() {
-                    let _ = DeleteDC(dc);
-                }
-                return None;
-            }
-            SelectObject(dc, bmp.into());
-            Some(Self {
-                hwnd,
-                dc,
-                bmp,
-                bits: bits.cast(),
-                width,
-                height,
-                visible: false,
-            })
-        }
-
-        fn pixels(&mut self) -> &mut [u32] {
-            // The top-down, 32-bit DIB has no row padding. It lives as long as this DC.
-            unsafe {
-                std::slice::from_raw_parts_mut(
-                    self.bits,
-                    self.width as usize * self.height as usize,
-                )
-            }
-        }
-
-        unsafe fn show(&mut self, x: i32, y: i32, width: i32, height: i32) {
-            debug_assert!(width > 0 && width <= self.width && height > 0 && height <= self.height);
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            if let Err(err) = UpdateLayeredWindow(
-                self.hwnd,
-                None,
-                Some(&POINT { x, y }),
-                Some(&SIZE {
-                    cx: width,
-                    cy: height,
-                }),
-                Some(self.dc),
-                Some(&POINT::default()),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            ) {
-                warn!("Could not display selection: {err}");
-                return;
-            }
-            if !self.visible {
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                self.visible = true;
-            }
-        }
-
-        unsafe fn hide(&mut self) {
-            if self.visible {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-                self.visible = false;
-            }
-        }
-
-        // A dark outer line stays visible on white pages. The white inner line
-        // and mint corners mark the exact boundaries on dark backgrounds.
-        unsafe fn edge(
-            &mut self,
-            x: i32,
-            y: i32,
-            width: i32,
-            height: i32,
-            horizontal: bool,
-            flip: bool,
-        ) {
-            let stride = self.width as usize;
-            let pixels = self.pixels();
-            for row in 0..height {
-                let start = row as usize * stride;
-                for (col, pixel) in pixels[start..start + width as usize].iter_mut().enumerate() {
-                    let (across, along, len) = if horizontal {
-                        (row, col as i32, width)
-                    } else {
-                        (col as i32, row, height)
-                    };
-                    let offset = if flip { EDGE - 1 - across } else { across };
-                    *pixel = match offset {
-                        0 => INK,
-                        1 | 2 => MINT,
-                        3 => WHITE,
-                        _ if along < 7 || along >= len - 7 => MINT,
-                        _ => 0,
-                    };
-                }
-            }
-            self.show(x, y, width, height);
-        }
-
-        unsafe fn label(&mut self, text: &str, font: HFONT) -> i32 {
-            let old_font = SelectObject(self.dc, font.into());
-            SetBkMode(self.dc, TRANSPARENT);
-            SetTextColor(self.dc, COLORREF(0x00FF_FFFF));
-            let mut text: Vec<u16> = text.encode_utf16().collect();
-            let mut rect = RECT::default();
-            let _ = DrawTextW(
-                self.dc,
-                &mut text,
-                &mut rect,
-                DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            let width = (rect.right + 28).min(self.width);
-            rect.right = width;
-            rect.bottom = self.height;
-            self.pixels().fill(INK);
-            let _ = DrawTextW(
-                self.dc,
-                &mut text,
-                &mut rect,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            SelectObject(self.dc, old_font);
-            // Finish GDI writes before restoring alpha on the text pixels.
-            let _ = GdiFlush();
-            let stride = self.width as usize;
-            for row in self.pixels().chunks_exact_mut(stride) {
-                for p in &mut row[..width as usize] {
-                    *p |= 0xFF00_0000;
-                }
-                row[..3].fill(MINT);
-            }
-            width
-        }
-    }
-
-    impl Drop for Surface {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = DeleteDC(self.dc);
-                let _ = DeleteObject(self.bmp.into());
-            }
-        }
-    }
-
-    struct Preview {
-        banner: Surface,
-        badge: Surface,
-        edges: [Surface; 4],
-        font: HFONT,
-    }
-
-    impl Preview {
-        unsafe fn new(hwnd: HWND, width: i32, height: i32) -> Option<Self> {
-            // Allocate two narrow rows, two narrow columns and two short
-            // labels. No display-sized bitmap, even for a full-monitor drag.
-            Some(Self {
-                banner: Surface::new(hwnd, (width - 16).min(960), LABEL_HEIGHT)?,
-                badge: Surface::new(hwnd, (width - 16).min(320), LABEL_HEIGHT)?,
-                edges: [
-                    Surface::new(hwnd, width, EDGE)?,
-                    Surface::new(hwnd, width, EDGE)?,
-                    Surface::new(hwnd, EDGE, height)?,
-                    Surface::new(hwnd, EDGE, height)?,
-                ],
-                font: CreateFontW(
-                    18,
-                    0,
-                    0,
-                    0,
-                    FW_SEMIBOLD.0 as i32,
-                    0,
-                    0,
-                    0,
-                    FONT_CHARSET(0),
-                    FONT_OUTPUT_PRECISION(0),
-                    FONT_CLIP_PRECISION(0),
-                    FONT_QUALITY(4),
-                    0,
-                    w!("Segoe UI"),
-                ),
-            })
-        }
-
-        unsafe fn hide_selection(&mut self) {
-            for edge in &mut self.edges {
-                edge.hide();
-            }
-            self.badge.hide();
-        }
-    }
-
-    impl Drop for Preview {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = DeleteObject(self.font.into());
-            }
-        }
-    }
-
     struct OverlayData {
-        mon_x: i32,
-        mon_y: i32,
         mon_w: i32,
         mon_h: i32,
         preview: Preview,
@@ -435,8 +184,7 @@ mod win32_overlay {
         cursor: (i32, i32),
         preset: AspectPreset,
         confirmed: Option<CropRect>,
-        last_paint: Option<Instant>,
-        scheduled: bool,
+        last_rect: Option<RECT>,
         paint_counter: Arc<AtomicU32>,
     }
 
@@ -464,91 +212,18 @@ mod win32_overlay {
             .clamp_even(self.mon_w as u32, self.mon_h as u32)
         }
 
-        unsafe fn show_instructions(&mut self) {
-            let mode = self.preset.label();
-            let text = if self.mon_w >= 760 {
-                format!("Drag to select   •   {mode}      [1] Free   [2] 16:9   [3] 9:16   [4] 1:1      Esc or right-click to cancel")
-            } else {
-                format!("Drag   •   {mode}   •   Esc to cancel")
-            };
-            let width = self.preview.banner.label(&text, self.preview.font);
-            self.preview.banner.show(
-                self.mon_x + (self.mon_w - width) / 2,
-                self.mon_y + 16,
-                width,
-                LABEL_HEIGHT,
-            );
-            self.paint_counter.fetch_add(1, Ordering::Relaxed);
-        }
-
-        unsafe fn cancel_timer(&mut self, hwnd: HWND) {
-            if self.scheduled {
-                let _ = KillTimer(Some(hwnd), PREVIEW_TIMER);
-                self.scheduled = false;
-            }
-        }
-
-        // Keep only the newest pointer position. The first move paints
-        // immediately, subsequent moves share a single pending timer.
-        unsafe fn request_preview(&mut self, hwnd: HWND) {
-            let elapsed = self
-                .last_paint
-                .map(|t| t.elapsed())
-                .unwrap_or(FRAME_INTERVAL);
-            if elapsed < FRAME_INTERVAL {
-                if self.scheduled {
-                    return;
-                }
-                let delay = (FRAME_INTERVAL - elapsed).as_millis() as u32 + 1;
-                self.scheduled = SetTimer(Some(hwnd), PREVIEW_TIMER, delay, None) != 0;
-                if self.scheduled {
-                    return;
-                }
-            }
-            self.paint_preview(hwnd);
-        }
-
-        unsafe fn paint_preview(&mut self, hwnd: HWND) {
-            self.cancel_timer(hwnd);
+        // WM_MOUSEMOVE already combines physical movement in the Windows
+        // queue. Submit the newest bounds immediately, including single pixels.
+        unsafe fn paint_preview(&mut self) -> windows::core::Result<()> {
             let Some(r) = self.selection() else {
-                return;
+                return Ok(());
             };
-            self.last_paint = Some(Instant::now());
-            let width = r.right - r.left;
-            let height = r.bottom - r.top;
-            if width < EDGE || height < EDGE {
-                self.preview.hide_selection();
-                return;
+            if self.last_rect != Some(r) {
+                self.preview.show(r)?;
+                self.last_rect = Some(r);
+                self.paint_counter.fetch_add(1, Ordering::Relaxed);
             }
-            let x = self.mon_x + r.left;
-            let y = self.mon_y + r.top;
-            let [top, bottom, left, right] = &mut self.preview.edges;
-            top.edge(x, y, width, EDGE, true, false);
-            bottom.edge(x, y + height - EDGE, width, EDGE, true, true);
-            left.edge(x, y, EDGE, height, false, false);
-            right.edge(x + width - EDGE, y, EDGE, height, false, true);
-
-            let crop = self.rect_to_crop(r);
-            let text = format!(
-                "{} × {} px   •   {}",
-                crop.width,
-                crop.height,
-                self.preset.label()
-            );
-            let badge_width = self.preview.badge.label(&text, self.preview.font);
-            let badge_x = r.left.clamp(8, self.mon_w - badge_width - 8);
-            let badge_y = if r.bottom + LABEL_HEIGHT + 10 <= self.mon_h {
-                r.bottom + 8
-            } else {
-                (r.top - LABEL_HEIGHT - 8).max(60)
-            };
-            self.preview.badge.show(
-                self.mon_x + badge_x,
-                self.mon_y + badge_y,
-                badge_width,
-                LABEL_HEIGHT,
-            );
-            self.paint_counter.fetch_add(1, Ordering::Relaxed);
+            Ok(())
         }
     }
 
@@ -575,8 +250,8 @@ mod win32_overlay {
 
         let mon_w = mon.width.max(320) as i32;
         let mon_h = mon.height.max(240) as i32;
-        // This popup is only a mouse/keyboard target. No background brush,
-        // redirected surface, full-screen alpha blending or GPU swap chain.
+        // DirectComposition supplies the visuals. The popup catches input
+        // without a background brush or a monitor-sized backing bitmap.
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
@@ -598,20 +273,22 @@ mod win32_overlay {
             let _ = tx.send(RegionOverlayResult::Cancelled);
             return;
         };
-        let Some(preview) = (unsafe { Preview::new(hwnd, mon_w, mon_h) }) else {
-            unsafe {
-                let _ = DestroyWindow(hwnd);
+        let preview = match unsafe { Preview::new(hwnd, mon_w, mon_h) } {
+            Ok(preview) => preview,
+            Err(error) => {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                warn!("Could not create region preview: {error}");
+                let _ = tx.send(RegionOverlayResult::Cancelled);
+                return;
             }
-            warn!("Could not create region preview");
-            let _ = tx.send(RegionOverlayResult::Cancelled);
-            return;
         };
+        paint_counter.fetch_add(1, Ordering::Relaxed);
 
         // The window, message loop and state stay on this thread. Keep data
         // in place until WM_DESTROY clears the window's pointer.
         let mut data = OverlayData {
-            mon_x: mon.x,
-            mon_y: mon.y,
             mon_w,
             mon_h,
             preview,
@@ -619,8 +296,7 @@ mod win32_overlay {
             cursor: (0, 0),
             preset: AspectPreset::Freeform,
             confirmed: None,
-            scheduled: false,
-            last_paint: None,
+            last_rect: None,
             paint_counter,
         };
         unsafe {
@@ -628,7 +304,6 @@ mod win32_overlay {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
-            (*ptr).show_instructions();
         }
         hwnd_slot.store(hwnd.0 as isize, Ordering::Release);
         if cancel_flag.load(Ordering::Acquire) {
@@ -681,9 +356,13 @@ mod win32_overlay {
                 };
                 if data.preset != preset {
                     data.preset = preset;
-                    data.show_instructions();
-                    if data.anchor.is_some() {
-                        data.request_preview(hwnd);
+                    if let Err(err) = data
+                        .preview
+                        .set_preset(preset)
+                        .and_then(|_| data.paint_preview())
+                    {
+                        warn!("Could not change region preset: {err}");
+                        let _ = DestroyWindow(hwnd);
                     }
                 }
             }
@@ -691,7 +370,7 @@ mod win32_overlay {
                 let data = &mut *ptr;
                 data.cursor = unpack_lparam_xy(lparam);
                 data.anchor = Some(data.cursor);
-                data.last_paint = None;
+                data.last_rect = None;
                 SetCapture(hwnd);
             }
             WM_MOUSEMOVE => {
@@ -699,27 +378,23 @@ mod win32_overlay {
                 let pos = unpack_lparam_xy(lparam);
                 if data.anchor.is_some() && data.cursor != pos {
                     data.cursor = pos;
-                    data.request_preview(hwnd);
-                }
-            }
-            WM_TIMER if wparam.0 == PREVIEW_TIMER => {
-                let data = &mut *ptr;
-                if data.scheduled {
-                    data.paint_preview(hwnd);
+                    if let Err(err) = data.paint_preview() {
+                        warn!("Could not display region: {err}");
+                        let _ = DestroyWindow(hwnd);
+                    }
                 }
             }
             WM_LBUTTONUP => {
                 let data = &mut *ptr;
-                // Never wait for the preview timer or use the last drawn bounds.
+                // The final button event can have a newer position than the last move.
                 data.cursor = unpack_lparam_xy(lparam);
                 if let Some(r) = data.selection() {
                     data.anchor = None;
-                    data.cancel_timer(hwnd);
                     if r.right - r.left >= 24 && r.bottom - r.top >= 24 {
                         data.confirmed = Some(data.rect_to_crop(r));
                         let _ = DestroyWindow(hwnd);
                     } else {
-                        data.preview.hide_selection();
+                        let _ = data.preview.hide_selection();
                         let _ = ReleaseCapture();
                     }
                 }
@@ -731,7 +406,6 @@ mod win32_overlay {
             }
             WM_DESTROY => {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                (*ptr).cancel_timer(hwnd);
                 let _ = ReleaseCapture();
                 PostQuitMessage(0);
             }
@@ -784,8 +458,11 @@ mod win32_overlay {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::time::{Duration, Instant};
+        use windows::Win32::Foundation::POINT;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetWindowLongW, PostMessageW, SendMessageW, GWL_EXSTYLE,
+            GetWindowLongW, PostMessageW, SendMessageW, GWL_EXSTYLE, SW_SHOWNOACTIVATE,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE,
         };
 
         fn pack_xy(x: i32, y: i32) -> LPARAM {
@@ -873,7 +550,7 @@ mod win32_overlay {
             picker.post(WM_LBUTTONDOWN, 1, pack_xy(100, 120));
             picker.post(WM_MOUSEMOVE, 1, pack_xy(320, 240));
             picker.post(WM_MOUSEMOVE, 1, pack_xy(360, 280));
-            // Mouse-up may arrive before the next scheduled paint.
+            // Mouse-up can be newer than the last move.
             picker.post(WM_LBUTTONUP, 0, pack_xy(500, 420));
             let (result, paints) = picker.finish();
             assert!(paints >= 2, "redraw did not execute");
@@ -882,6 +559,30 @@ mod win32_overlay {
                 RegionOverlayResult::Confirmed(CropRect {
                     x: 100,
                     y: 120,
+                    width: 400,
+                    height: 300,
+                })
+            );
+        }
+
+        #[test]
+        fn overlay_updates_on_single_pixels_and_only_rounds_on_release() {
+            let picker = Picker::open(-8000, 0, 800, 600);
+            picker.post(WM_LBUTTONDOWN, 1, pack_xy(101, 121));
+            for x in [499, 500, 501, 502] {
+                picker.post(WM_MOUSEMOVE, 1, pack_xy(x, 422));
+            }
+            picker.post(WM_LBUTTONUP, 0, pack_xy(502, 422));
+            let (result, paints) = picker.finish();
+            assert!(
+                paints >= 5,
+                "each one-pixel step should reach the compositor"
+            );
+            assert_eq!(
+                result,
+                RegionOverlayResult::Confirmed(CropRect {
+                    x: 101,
+                    y: 121,
                     width: 400,
                     height: 300,
                 })
@@ -907,6 +608,50 @@ mod win32_overlay {
                     height: 200,
                 })
             );
+        }
+
+        #[test]
+        #[ignore = "Manual sustained drag latency check"]
+        fn overlay_sustained_drag() {
+            for (width, height) in [(1920, 1080), (5120, 1440)] {
+                let picker = Picker::open(-8000, 0, width, height);
+                let send = |msg, x, y| unsafe {
+                    let _ = SendMessageW(picker.hwnd, msg, Some(WPARAM(1)), Some(pack_xy(x, y)));
+                };
+                send(WM_LBUTTONDOWN, 20, 20);
+                // Warm up, then feed one-pixel steps at 120 Hz. Measure time
+                // inside the picker, independently of desktop presentation.
+                let x = width as i32 - 180;
+                let y = height as i32 - 180;
+                send(WM_MOUSEMOVE, x, y);
+                thread::sleep(Duration::from_millis(80));
+                let before = picker.paints.load(Ordering::Relaxed);
+                let mut latencies = Vec::new();
+                let start = Instant::now();
+                for i in 1..=120 {
+                    let due = start + Duration::from_secs_f64(i as f64 / 120.0);
+                    thread::sleep(due.saturating_duration_since(Instant::now()));
+                    let sent = Instant::now();
+                    send(WM_MOUSEMOVE, x + i, y + i);
+                    latencies.push(sent.elapsed());
+                }
+                let elapsed = start.elapsed();
+                thread::sleep(Duration::from_millis(60));
+                let updates = picker.paints.load(Ordering::Relaxed) - before;
+                picker.post(WM_LBUTTONUP, 0, pack_xy(x + 120, y + 120));
+                let (result, _) = picker.finish();
+                latencies.sort_unstable();
+                println!("{width}x{height}: {updates} previews for 120 inputs in {elapsed:?}, median {:?}, p95 {:?}, max {:?}", latencies[59], latencies[113], latencies[119]);
+                assert_eq!(
+                    result,
+                    RegionOverlayResult::Confirmed(CropRect {
+                        x: 20,
+                        y: 20,
+                        width: width - 80,
+                        height: height - 80
+                    })
+                );
+            }
         }
 
         #[test]
@@ -990,6 +735,11 @@ mod win32_overlay {
                 let _ = SendMessageW(hwnd, WM_MOUSEMOVE, Some(WPARAM(1)), Some(pack_xy(440, 340)));
                 thread::sleep(Duration::from_millis(150));
                 let edge = read_color(458, 280);
+                let outside = read_color(460, 280);
+                let top = read_color(260, 151);
+                let bottom = read_color(260, 388);
+                let left = read_color(121, 280);
+                let past_corner = read_color(480, 151);
                 let inside = read_color(point.x, point.y);
                 picker.post(WM_RBUTTONUP, 0, LPARAM(0));
                 let (result, paints) = picker.finish();
@@ -1000,6 +750,12 @@ mod win32_overlay {
                 assert_eq!(background, 0xffffff);
                 assert_eq!(inside, background);
                 assert_ne!(edge, background);
+                assert_eq!(outside, background);
+                assert_eq!(
+                    past_corner, background,
+                    "stripe must stop at the right corner"
+                );
+                assert_eq!([top, bottom, left], [edge; 3]);
                 assert!(paints >= 3);
                 assert_eq!(result, RegionOverlayResult::Cancelled);
             }

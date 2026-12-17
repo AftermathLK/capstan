@@ -29,7 +29,7 @@ Most screen recorders are either bloated Electron/WebView wrappers or heavy broa
 ### Capture & Framing
 - **Full Monitor Capture** with multi-monitor display selection.
 - **Window Capture** to cleanly record a specific application window.
-- **Live region capture** keeps the desktop visible. Drag to outline an area and see its pixel dimensions. The picker draws the instructions once, then updates only the outline and size label as you drag. Press `1` for freeform, `2` for 16:9, `3` for 9:16 or `4` for square. Release to confirm or use Esc or right-click to cancel.
+- **Live region capture** keeps the desktop and dock visible. The outline and dimensions follow the pointer one pixel at a time. Press `1` for freeform, `2` for 16:9, `3` for 9:16 or `4` for square. Release to confirm or use Esc or right-click to cancel. On release, Capstan rounds odd widths and heights down by one pixel for video encoding.
 - **Capture exclusion** uses `WDA_EXCLUDEFROMCAPTURE` by default when the dock can overlap the recorded area. The recording panel shows whether the dock is outside the selected region or excluded by Windows.
 
 ### Vertical Floating Micro-Dock & Controls
@@ -78,12 +78,14 @@ winget install Gyan.FFmpeg
 # Run unit & live Win32 overlay tests
 cargo test
 
-# On an interactive Windows desktop, include the picker timing and transparency checks
-cargo test --release --locked win32_overlay -- --include-ignored --nocapture --test-threads=1
+# On an interactive Windows desktop, include picker timing and transparency checks
+cargo test --release --locked region_overlay -- --include-ignored --nocapture --test-threads=1
 
 # Run headless end-to-end verification (captures MKV + exercises all export pipelines)
 cargo run -- --self-test --duration 3 --with-audio --pause-test --test-postprocess
 ```
+
+The sustained drag test sends 120 single-pixel moves over one second. It counts updates submitted to Windows DirectComposition and measures the time to handle each message. The number of frames you see also depends on your display and the desktop compositor.
 
 ---
 
